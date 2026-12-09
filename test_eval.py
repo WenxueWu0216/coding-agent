@@ -156,3 +156,46 @@ def test_editing_protected_tests_is_tampering():
     r = ev.run_task(task, "m", 20, client=cheat)
     assert not r["passed"] and r["failure_type"] == "tampered"
     assert r["tampered"] == ["tests/test_slug.py"]
+
+
+class MessageClient:
+    """Like FakeClient, but returns real anthropic Message objects, as the API does."""
+
+    def __init__(self, script):
+        self.script = list(script)
+        self.messages = self
+
+    def create(self, **kwargs):
+        import anthropic
+        content, stop = self.script.pop(0)
+        blocks = [{"type": "text", "text": b.text} if b.type == "text" else
+                  {"type": "tool_use", "id": b.id, "name": b.name, "input": b.input} for b in content]
+        return anthropic.types.Message.model_validate({
+            "id": "msg_1", "type": "message", "role": "assistant", "model": "m", "content": blocks,
+            "stop_reason": stop, "stop_sequence": None, "usage": {"input_tokens": 1000, "output_tokens": 100}})
+
+
+def test_record_then_replay_reproduces_the_run(tmp_path):
+    from model_log import RecordingClient, ReplayClient
+
+    rec = RecordingClient(MessageClient(FIX))
+    first = ev.run_task(TASK, "m", 20, client=rec)
+    rec.save(tmp_path / "log.jsonl")
+    assert len(rec.calls) == 3 and all(c["latency_ms"] >= 0 for c in rec.calls)
+
+    replay = ReplayClient(tmp_path / "log.jsonl")
+    again = ev.run_task(TASK, "m", 20, client=replay)
+    assert replay.unused == 0
+    for key in ("passed", "steps", "tool_calls", "edits", "input_tokens", "output_tokens", "stop"):
+        assert again[key] == first[key], key
+
+
+def test_replay_that_runs_out_is_a_crash_not_a_pass(tmp_path):
+    from model_log import RecordingClient, ReplayClient
+
+    rec = RecordingClient(MessageClient(FIX[:1] + [([text("done")], "end_turn")]))
+    ev.run_task(TASK, "m", 20, client=rec)
+    rec.calls = rec.calls[:1]   # as if the harness now made the agent need a call that was never recorded
+    rec.save(tmp_path / "short.jsonl")
+    r = ev.run_task(TASK, "m", 20, client=ReplayClient(tmp_path / "short.jsonl"))
+    assert r["failure_type"] == "harness_crash" and "ReplayExhausted" in r["stop"]
