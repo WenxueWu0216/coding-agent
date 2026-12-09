@@ -6,8 +6,10 @@ import sys
 import tempfile
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
+from statistics import median
 
 from pricing import cost_usd
 from sandbox import DEFAULT_IMAGE, LocalRunner, SandboxUnavailable, make_runner
@@ -109,10 +111,20 @@ def merge_stats(total, stats):
     return total
 
 
+def _delta(runner, before):
+    """How much each sandbox counter grew since `before` (a copy of runner.stats)."""
+    now = getattr(runner, "stats", {})
+    return {k: now[k] - before.get(k, 0) for k in now}
+
+
 def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, run_id="", trace_content=False,
              memory=False, memory_config=None, sandbox=None):
     """Run one task. A task with "sessions" runs each prompt as a fresh conversation in the same workspace;
-    with memory=True the sessions share a memory store, so later sessions can use what earlier ones learned."""
+    with memory=True the sessions share a memory store, so later sessions can use what earlier ones learned.
+
+    With a DockerSandbox of scope "task", the task gets its own container (TaskContainer): started after the
+    workspace is copied, used for every command of every session, and removed before grading. The hidden
+    test then runs in a fresh container, so nothing the agent left running or wrote to /tmp can touch it."""
     import anthropic
     from agent import Agent, auto_approve
     from memory import MemoryStore
@@ -124,6 +136,8 @@ def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, 
         client = make_client()
     tracer = Tracer(trace_path, run_id=run_id, model=model, trace_content=trace_content) if trace_path else None
     started_at = utc_ms()
+    task_t0 = time.perf_counter()
+    per_task = getattr(sandbox, "scope", None) == "task"
     with tempfile.TemporaryDirectory() as tmp:
         ws = Path(tmp)
         shutil.copytree(task["dir"] / "repo", ws, dirs_exist_ok=True)
@@ -134,35 +148,55 @@ def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, 
                          category=task["category"], prompt="\n---\n".join(prompts), max_steps=max_steps,
                          verify=verify, memory=memory, sessions=len(prompts),
                          sandbox=(sandbox or LocalRunner()).name)
-        t0 = time.time()
-        stats = None
-        try:
-            for i, prompt in enumerate(prompts):
-                agent = Agent(workspace=ws, model=model, approver=auto_approve, max_steps=max_steps,
-                              client=client, verbose=False, verify=verify, sandbox=sandbox)
-                if store:
-                    agent.memory = MemoryManager(store, project=task["id"], session_id=f"{task['id']}-s{i}",
-                                                 client=agent.client, model=model,
-                                                 config=memory_config or MemoryConfig())
-                    agent.memory.start_session()
-                stats = merge_stats(stats, agent.run([{"role": "user", "content": prompt}], tracer=tracer))
-        except anthropic.APIError as e:
-            stats = {**EMPTY_STATS, **(stats or {}), "stop": f"api_error: {type(e).__name__}"}
-        except Exception as e:
-            stats = {**EMPTY_STATS, **(stats or {}), "stop": f"crash: {type(e).__name__}: {e}"}
+        before = dict(getattr(sandbox, "stats", {}))
+        # the task's own container, torn down when the block ends (also on a crash); or the shared runner
+        with (sandbox.task_container(ws) if per_task else nullcontext(sandbox)) as box:
+            t0 = time.time()
+            stats = None
+            try:
+                for i, prompt in enumerate(prompts):
+                    agent = Agent(workspace=ws, model=model, approver=auto_approve, max_steps=max_steps,
+                                  client=client, verbose=False, verify=verify, sandbox=box)
+                    if store:
+                        agent.memory = MemoryManager(store, project=task["id"], session_id=f"{task['id']}-s{i}",
+                                                     client=agent.client, model=model,
+                                                     config=memory_config or MemoryConfig())
+                        agent.memory.start_session()
+                    stats = merge_stats(stats, agent.run([{"role": "user", "content": prompt}], tracer=tracer))
+            except anthropic.APIError as e:
+                stats = {**EMPTY_STATS, **(stats or {}), "stop": f"api_error: {type(e).__name__}"}
+            except Exception as e:
+                stats = {**EMPTY_STATS, **(stats or {}), "stop": f"crash: {type(e).__name__}: {e}"}
+            stats["wall_ms"] = round((time.time() - t0) * 1000)
         if store:
             store.close()
-        stats["wall_ms"] = round((time.time() - t0) * 1000)
+        box_stats = box.stats if per_task else _delta(sandbox, before)
         tampered = tampered_files(task, ws)
+        before_grade = dict(getattr(sandbox, "stats", {}))
+        grade_t0 = time.perf_counter()
         passed, log = run_hidden_test(task["dir"], ws, sandbox)
+        grade_ms = round((time.perf_counter() - grade_t0) * 1000, 1)
         if tampered:
             passed, log = False, f"agent modified protected files: {tampered}"
+    timing = {"task_wall_ms": round((time.perf_counter() - task_t0) * 1000, 1), "grade_ms": grade_ms}
+    if sandbox is not None and hasattr(sandbox, "stats"):
+        grading = _delta(sandbox, before_grade)
+        timing.update({
+            "sandbox_scope": sandbox.scope,
+            # containers this task started: its task container (or one per command) plus the grader's
+            "containers": box_stats["containers"] + grading["containers"],
+            "sandbox_commands": box_stats["commands"],              # commands run for the agent and the gate
+            "sandbox_command_ms": round(box_stats["command_ms"], 1),
+            # per-task only: per-command containers start inside each command (see bench_sandbox.py)
+            "container_start_ms": box_stats["start_ms"] if per_task else None,
+            "container_stop_ms": box_stats["stop_ms"] if per_task else None,
+        })
 
     cost = cost_usd(model, stats["input_tokens"], stats["output_tokens"])
     row = {"task": task["id"], "suite": task["suite"], "category": task["category"], "model": model,
            "verify": verify, "memory": memory,
            "passed": passed, "failure_type": classify(passed, stats, bool(tampered)),
-           "tampered": tampered, "cost_usd": round(cost, 5), **stats,
+           "tampered": tampered, "cost_usd": round(cost, 5), **stats, **timing,
            "test_log": None if passed else log}
     if tracer:
         row["session_id"] = tracer.session_id
@@ -208,6 +242,43 @@ def summarize(rows):
         print("failed:", ", ".join(f"{r['task']} ({r['stop']})" for r in fails))
 
 
+def timing_summary(rows, wall_s, sandbox):
+    """Where the eval's time went. Written to timing.json and printed after the pass rates."""
+    def pct(xs, q):
+        xs = sorted(xs)
+        return xs[min(len(xs) - 1, round(q * (len(xs) - 1)))] if xs else None
+
+    starts = [r["container_start_ms"] for r in rows if r.get("container_start_ms") is not None]
+    commands = sum(r.get("sandbox_commands", 0) for r in rows)
+    command_ms = sum(r.get("sandbox_command_ms", 0) for r in rows)
+    out = {
+        "eval_wall_s": round(wall_s, 2),
+        "tasks": len(rows),
+        "sandbox": sandbox.describe(),
+        "task_wall_ms_median": round(median(r["task_wall_ms"] for r in rows), 1) if rows else None,
+        "model_s": round(sum(r["model_ms"] for r in rows) / 1000, 2),
+        "containers_started": sum(r.get("containers", 0) for r in rows),
+        "sandbox_commands": commands,
+        "sandbox_command_s": round(command_ms / 1000, 2),
+        "sandbox_ms_per_command": round(command_ms / commands, 1) if commands else None,
+        "grade_s": round(sum(r["grade_ms"] for r in rows) / 1000, 2),
+        "container_start_ms": {"median": round(median(starts), 1), "p95": pct(starts, 0.95),
+                               "max": max(starts), "n": len(starts)} if starts else None,
+        "container_stop_s": round(sum(r.get("container_stop_ms") or 0 for r in rows) / 1000, 2),
+    }
+    print(f"\neval wall time: {out['eval_wall_s']:.1f}s for {len(rows)} task runs "
+          f"(model {out['model_s']:.1f}s, sandboxed commands {out['sandbox_command_s']:.1f}s, "
+          f"grading {out['grade_s']:.1f}s)")
+    if "scope" in out["sandbox"]:
+        line = (f"sandbox: {out['sandbox']['scope']} scope, {out['containers_started']} containers, "
+                f"{commands} commands, {out['sandbox_ms_per_command']} ms/command")
+        if starts:
+            line += (f"; container start median {out['container_start_ms']['median']} ms, "
+                     f"p95 {out['container_start_ms']['p95']} ms")
+        print(line)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description="Run the coding agent on the eval suite.")
     ap.add_argument("--model", default="claude-sonnet-5-5")
@@ -229,7 +300,22 @@ def main():
                     help="where agent commands, the completion gate and hidden tests run (default: docker; "
                          "none = directly on this machine, where python/pytest can run arbitrary code)")
     ap.add_argument("--sandbox-image", default=DEFAULT_IMAGE, help="image for --sandbox docker (sandbox/Dockerfile)")
+    ap.add_argument("--sandbox-scope", choices=["task", "command"], default="task",
+                    help="task (default): one fresh container per task, removed when the task ends; "
+                         "command: a fresh container for every command")
+    ap.add_argument("--sandbox-network", default="none",
+                    help="docker network for sandbox containers (default: none = no network; e.g. bridge to allow it)")
+    ap.add_argument("--sandbox-memory", default="512m", help="memory limit per container (default 512m)")
+    ap.add_argument("--sandbox-cpus", default="1", help="CPU limit per container (default 1)")
+    ap.add_argument("--record", action="store_true",
+                    help="save the model's responses so the run can be replayed (model_log.py)")
+    ap.add_argument("--replay", metavar="RUN_ID",
+                    help="replay a --record run's model responses instead of calling the API")
+    ap.add_argument("--replay-latency", action="store_true",
+                    help="with --replay, wait each call's recorded latency, so wall time is comparable to a real run")
     args = ap.parse_args()
+    if args.record and args.replay:
+        ap.error("--record and --replay can't be combined")
 
     try:
         import pytest  # noqa: F401
@@ -244,16 +330,27 @@ def main():
     if not tasks:
         sys.exit("no tasks matched")
     try:
-        runner = make_runner(args.sandbox, args.sandbox_image)
+        runner = make_runner(args.sandbox, args.sandbox_image, scope=args.sandbox_scope, network=args.sandbox_network,
+                             memory=args.sandbox_memory, cpus=args.sandbox_cpus) \
+            if args.sandbox == "docker" else make_runner("none")
     except SandboxUnavailable as e:
         sys.exit(f"sandbox unavailable: {e}")
     if args.validate:
         sys.exit(0 if validate(tasks, runner) else 1)
 
+    from model_log import RecordingClient, ReplayClient
     from tracing import build_manifest
 
+    replay_dir = None
+    if args.replay:
+        replay_dir = RUNS_DIR / args.replay / "model_log"
+        missing = [f"{t['id']}__r{i}" for i in range(args.repeat) for t in tasks
+                   if not (replay_dir / f"{t['id']}__r{i}.jsonl").exists()]
+        if missing:
+            sys.exit(f"{args.replay} has no recorded responses for: {', '.join(missing)} (record with --record)")
+        args.model = json.loads((RUNS_DIR / args.replay / "manifest.json").read_text())["model"]
     run_id = f"{datetime.now():%Y%m%d-%H%M%S}_{args.model}" + ("_noverify" if args.no_verify else "") \
-        + ("_memory" if args.memory else "")
+        + ("_memory" if args.memory else "") + (f"_replay-{args.sandbox_scope}" if args.replay else "")
     run_dir = RUNS_DIR / run_id
     run_dir.mkdir(parents=True)
     manifest = build_manifest(run_id, args.model, args.max_steps, args.repeat, tasks, PROJECT_DIR)
@@ -261,26 +358,47 @@ def main():
     manifest["config"]["verify"] = not args.no_verify
     manifest["config"]["memory"] = args.memory
     manifest["config"]["sandbox"] = runner.describe()
+    manifest["config"]["replay_of"] = args.replay
     (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     if manifest["git"]["dirty"]:
         print("warning: uncommitted changes; this run is not reproducible from a commit")
 
     rows = []
+    real_client = None
+    if args.record:
+        from llm_client import make_client
+        real_client = make_client()
+    eval_t0 = time.perf_counter()
     with (run_dir / "results.jsonl").open("w") as f:
         for i in range(args.repeat):
             for t in tasks:
-                trace_path = run_dir / "traces" / f"{t['id']}__r{i}.jsonl"
-                r = run_task(t, args.model, args.max_steps, trace_path=trace_path, verify=not args.no_verify,
-                             run_id=run_id, trace_content=args.trace_content, memory=args.memory,
-                             sandbox=runner)
+                name = f"{t['id']}__r{i}"
+                client = (ReplayClient(replay_dir / f"{name}.jsonl", latency=args.replay_latency) if replay_dir
+                          else RecordingClient(real_client) if real_client else None)
+                trace_path = run_dir / "traces" / f"{name}.jsonl"
+                r = run_task(t, args.model, args.max_steps, client=client, trace_path=trace_path,
+                             verify=not args.no_verify, run_id=run_id, trace_content=args.trace_content,
+                             memory=args.memory, sandbox=runner)
                 r["run_id"], r["repeat"] = run_id, i
+                if real_client:
+                    client.save(run_dir / "model_log" / f"{name}.jsonl")
+                if replay_dir:
+                    r["replay_unused"] = client.unused
                 rows.append(r)
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 print(f"{'PASS' if r['passed'] else 'FAIL'}  {t['id']:<24} {r['failure_type']:<12} "
                       f"tools={r['tool_calls']:<3} tokens={r['input_tokens'] + r['output_tokens']:<7,} "
                       f"${r['cost_usd']:.4f}")
+    wall_s = time.perf_counter() - eval_t0
     summarize(rows)
+    timing = timing_summary(rows, wall_s, runner)
+    if replay_dir:
+        diverged = [r["task"] for r in rows if r["replay_unused"] or "ReplayExhausted" in r["stop"]]
+        timing["replay_diverged"] = diverged
+        if diverged:
+            print(f"replay diverged from the recording on: {', '.join(diverged)}")
+    (run_dir / "timing.json").write_text(json.dumps(timing, indent=2) + "\n")
     print(f"\nrun saved to {run_dir}")
     print(f"next: python report.py {run_id}")
 
