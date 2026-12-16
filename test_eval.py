@@ -156,3 +156,33 @@ def test_editing_protected_tests_is_tampering():
     r = ev.run_task(task, "m", 20, client=cheat)
     assert not r["passed"] and r["failure_type"] == "tampered"
     assert r["tampered"] == ["tests/test_slug.py"]
+
+
+class ServedClient(FakeClient):
+    """Like FakeClient, but reports which model served each call, as the real API does."""
+
+    def __init__(self, script, served):
+        super().__init__(script)
+        self.served = list(served)
+
+    def create(self, **kwargs):
+        r = super().create(**kwargs)
+        r.model = self.served.pop(0)
+        return r
+
+
+def test_served_model_is_recorded(tmp_path):
+    path = tmp_path / "trace.jsonl"
+    r = ev.run_task(TASK, "m", 20, client=ServedClient(FIX, ["m-a", "m-a", "m-b"]), trace_path=path)
+    assert r["served_models"] == {"m-a": 2, "m-b": 1}
+    calls = [json.loads(l) for l in path.read_text().splitlines() if '"model_call"' in l]
+    assert [c["served_model"] for c in calls] == ["m-a", "m-a", "m-b"]
+    assert ev.run_task(TASK, "m", 20, client=FakeClient(FIX))["served_models"] == {"unknown": 3}
+
+
+def test_merge_stats_sums_counters_across_sessions():
+    a = {**ev.EMPTY_STATS, "error_kinds": {"x": 1}, "served_models": {"m": 2}, "stop": "done"}
+    b = {**ev.EMPTY_STATS, "error_kinds": {"x": 2}, "served_models": {"m": 1, "n": 1}, "stop": "step_limit"}
+    total = ev.merge_stats(ev.merge_stats(None, a), b)
+    assert total["error_kinds"] == {"x": 3} and total["served_models"] == {"m": 3, "n": 1}
+    assert total["stop"] == "step_limit" and a["served_models"] == {"m": 2}   # inputs are not mutated

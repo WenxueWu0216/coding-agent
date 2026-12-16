@@ -97,9 +97,10 @@ def classify(passed, stats, tampered=False):
 def merge_stats(total, stats):
     """Add one session's stats to a multi-session task's totals."""
     if total is None:
-        return {**stats, "error_kinds": dict(stats["error_kinds"])}
+        return {k: dict(v) if isinstance(v, dict) else v for k, v in stats.items()}
     for k, v in stats.items():
-        if k == "error_kinds":
+        if isinstance(v, dict):   # counters: error_kinds, served_models
+            total.setdefault(k, {})
             for kind, n in v.items():
                 total[k][kind] = total[k].get(kind, 0) + n
         elif isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -181,7 +182,7 @@ def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, 
 
 EMPTY_STATS = {"steps": 0, "tool_calls": 0, "edits": 0, "tool_errors": 0, "error_kinds": {},
                "input_tokens": 0, "output_tokens": 0, "model_ms": 0, "tool_ms": 0,
-               "verify_runs": 0, "verify_failures": 0}
+               "verify_runs": 0, "verify_failures": 0, "served_models": {}}
 
 
 def summarize(rows):

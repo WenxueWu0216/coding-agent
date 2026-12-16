@@ -271,10 +271,15 @@ class Agent:
         stats["model_ms"] += ms
         stats["input_tokens"] += u.input_tokens
         stats["output_tokens"] += u.output_tokens
+        # The model id the API says served this call. Requested and served ids can differ (an alias
+        # moving to a new snapshot, a fallback), so ablation configs are only comparable if these match.
+        served = getattr(response, "model", None) or "unknown"
+        stats["served_models"][served] = stats["served_models"].get(served, 0) + 1
         texts = [b.text for b in response.content if b.type == "text"]
         self._model_event = trace("model_call", parent=self._root, step=step, latency_ms=ms,
                                   input_tokens=u.input_tokens, output_tokens=u.output_tokens,
-                                  stop_reason=response.stop_reason, text=" ".join(texts)[:500])
+                                  stop_reason=response.stop_reason, text=" ".join(texts)[:500],
+                                  served_model=served)
         messages.append({"role": "assistant", "content": response.content})
         for t in texts:
             self.log(f"\nClaude: {t}")
@@ -326,7 +331,7 @@ class Agent:
         self._model_event = None
         stats = {"steps": 0, "tool_calls": 0, "edits": 0, "tool_errors": 0, "error_kinds": {},
                  "input_tokens": 0, "output_tokens": 0, "model_ms": 0, "tool_ms": 0,
-                 "verify_runs": 0, "verify_failures": 0, "stop": "step_limit"}
+                 "verify_runs": 0, "verify_failures": 0, "served_models": {}, "stop": "step_limit"}
         stats["verified"] = False
         if self.verifier:
             self.verifier.reset()
