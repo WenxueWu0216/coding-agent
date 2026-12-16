@@ -27,6 +27,56 @@ Hard suite (12 tasks), 3 repeats per task, used to choose the default model:
 
 Haiku matched Sonnet on 11 of 12 tasks at about 1/16 of the cost. All of its misses came from one task whose hidden test required behavior the task never specified; auditing the traces caught this, and the task spec was fixed rather than tuning the agent to it. Both runs were measured before the completion gate below was added.
 
+## Ablation Study
+
+How much does each reliability feature contribute? One run compares four configurations of the same agent on the same 32 tasks (core 20 + hard 12), 3 repeats each, with `claude-haiku-5-5`:
+
+| Config | Completion gate | Memory |
+|---|---|---|
+| `full` | on | on |
+| `no_verify` | off | on |
+| `no_memory` | on | off |
+| `none` | off | off |
+
+### Results
+
+**Not run yet.** The environment this was built in had no Anthropic API key, so there are no measured numbers here, and none have been estimated. The tables will come from `ablation_report.py` on a real run. To produce them:
+
+```bash
+docker build -t coding-agent-sandbox sandbox/
+export EVAL_ANTHROPIC_API_KEY=...
+python eval.py --ablation --suite all --repeat 3 --model claude-haiku-5-5 --max-cost-usd 5
+python ablation_report.py latest           # prints markdown, saves evals/runs/RUN_ID/ablation.md
+```
+
+If the run stops (cost limit, network, Ctrl-C), `python eval.py --ablation --suite all --repeat 3 --model claude-haiku-5-5 --resume RUN_ID` continues it; it refuses if the model, prompt, tools, task set, commit or configuration changed. Optional, where memory can actually help (see below): the same command with `--suite memory`.
+
+### How the comparison is kept fair
+
+- **One run, one manifest.** All four configurations run inside one run, so they share the task-set hash, prompt and tool-schema hashes, model id, git commit, `max_steps`, `max_tokens` and sandbox. An ablation refuses to start with uncommitted changes.
+- **Interleaved, seeded order.** For each task and repeat, the four configurations run back to back in an order shuffled by `--order-seed` (recorded in the manifest). Running each configuration as its own batch would tie it to a time of day, API load and rate limits; interleaving spreads those evenly.
+- **No model seed exists.** The API takes no seed, and Haiku 5.5 rejects non-default `temperature`, so outputs cannot be made deterministic. Variance is handled with repeats and paired comparisons instead: each effect is computed within a task, then averaged over tasks.
+- **Served model is checked.** Every model call records the model id the API reports serving it (`served_model` in traces, `served_models` per task run). The report warns if a run was served by more than one model.
+- **2x2 effects with uncertainty.** The completion gate's main effect is ½[(full − no_verify) + (no_memory − none)], memory's likewise, plus the interaction. Each comes with a 95% bootstrap interval that resamples tasks, not task runs, since repeats of one task are correlated. An interval that includes 0 is reported as "cannot be told apart from noise".
+- **Infrastructure failures are shown separately.** `api_error` and `harness_crash` count as failures but are flagged in the report, so an outage is not read as an agent regression.
+
+### What the report contains
+
+Per configuration: pass rate (overall, by suite, by category), tokens, cost and tool calls per task run, latency p50/p95. Per feature: pass-rate delta in points and cost delta per run, with intervals. Mechanism: completion-gate checks run and failed, task runs the gate rescued (failed a check, got the feedback, then passed), rollbacks, memory tokens. Failures: counts by `failure_type` and `failure_root_cause` for each configuration.
+
+### Conclusions
+
+Not written yet: they will be stated from the measured numbers after the run, not before.
+
+### Limitations
+
+- **Small sample.** 32 tasks x 3 repeats = 96 task runs per configuration. Differences of a few points will usually fall inside the interval; the 32 tasks are also the unit the interval resamples, so it is coarse.
+- **Memory has little to work with on these tasks.** Every core and hard task is a single session with a fresh memory store, so nothing can be retrieved from earlier work. On this task set the memory comparison mostly measures memory's overhead (two extra tool schemas in every call, one proposal call per run), not its benefit. The 5-task memory suite, where facts are only available from earlier sessions, is the test of benefit; its results should be reported separately.
+- **The completion gate has limited room.** Only 3 of the 32 tasks ship visible tests. On the other 29, the gate can only run Ruff's error rules and any tests the agent writes itself. Haiku already scored highly on these suites before the gate was added (see Results above), which leaves little headroom.
+- **One model.** Only Haiku 5.5. A weaker model may lean on the gate more, a stronger one less.
+- **Hidden tests define success.** A feature that improves code in ways the hidden tests don't check (style, unrelated regressions) won't show up.
+- **Latency depends on where it runs.** Docker adds about 0.2 s per command; latencies from different machines or sandboxes are not comparable.
+
 ## How it works
 
 ```mermaid
@@ -120,6 +170,7 @@ The threat model assumes the model can be manipulated by prompt injection inside
 - **Task validation:** `--validate` checks that every hidden test fails on the original code and passes with the reference fix. This caught a stale-bytecode bug (same-size edits within the same second reused cached `.pyc` files) that would have scored correct fixes as failures.
 - **Tamper detection:** tasks can mark files as protected, such as visible tests the agent is told not to edit. If the agent changes them, the run is scored `tampered` instead of passing, so it can't succeed by weakening the tests.
 - **Repeats** (`--repeat N`) measure variance, since model outputs are non-deterministic.
+- **Ablation** (`--ablation`, or `--configs` for a subset) runs feature configurations interleaved in one run; `ablation_report.py` compares them. See [Ablation Study](#ablation-study).
 - An **oracle test** replays every reference solution through the full harness and must score 100%, which verifies the harness itself.
 
 ### Observability
@@ -609,7 +660,9 @@ Evaluation:
 python eval.py --validate                              # check tasks, no API calls
 python eval.py --repeat 3 --model claude-haiku-5-5     # run all tasks
 python eval.py --suite hard --model claude-sonnet-5-5   # only the hard suite
-python eval.py --suite hard --no-verify                 # ablation: gate off
+python eval.py --suite hard --no-verify                 # gate off
+python eval.py --ablation --repeat 3 --model claude-haiku-5-5 --max-cost-usd 5   # all 4 feature configs
+python ablation_report.py latest                       # markdown comparison of an ablation run
 python report.py latest                                # summary of the newest run
 python report.py latest --trace 17_slugify             # step-by-step trace of one task
 python report.py OLD_RUN NEW_RUN --threshold 0.9       # regression report
@@ -640,6 +693,7 @@ safety.py         Path sandbox and command allowlist
 eval.py           Eval harness: task runner, hidden tests, scoring, failure taxonomy
 tracing.py        JSONL tracer (event envelope, redaction, root-cause rules) and run manifest
 report.py         Run summaries, traces, regression comparison
+ablation_report.py  Ablation run: per-config tables, 2x2 feature effects with bootstrap intervals
 loader.py         Validates traces and loads them into ClickHouse; --watch for continuous ingest
 schema.sql        ClickHouse tables: events, sessions (materialized view), rejected_rows
 queries/          Analytics SQL; queries.py runs them
@@ -668,6 +722,8 @@ evals/runs/       Run outputs (git-ignored): manifest.json, results.jsonl, trace
 test_safety.py    19 security tests
 test_sandbox.py   Docker sandbox: flags, and attacks that get past the allowlist (skipped without Docker)
 test_eval.py      Harness, tracing, taxonomy, and regression tests
+test_ablation.py  Ablation schedule, per-config features, resume, cost limit
+test_ablation_report.py  Feature effects against hand-computed numbers, report tables
 test_verify.py    Completion gate: feedback, rollback, baseline handling
 test_review.py    Hunk splitting, partial apply, user edits, agent integration
 test_checkpoints.py  Undo/redo, untouched user git state, ignored files, CLI session
@@ -705,6 +761,8 @@ test_browser_injection.py  Injected page instructions vs gates (scripted; real m
 - [x] Docker sandbox for tool execution
 - [x] Agent memory: SQLite store, summaries of old turns, retrieval, forgetting, MCP server
 - [ ] Real memory-on vs memory-off eval numbers (needs a run with an API key)
+- [x] Ablation harness: interleaved feature configurations, 2x2 effects with intervals
+- [ ] Real ablation numbers (needs a run with an API key)
 - [ ] MCP client support
 - [x] Browser automation: tools, MCP server, record/replay with model repair, traces, eval
 - [ ] Browser: DNS pinning, multi-tab, recording across page navigations
