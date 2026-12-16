@@ -93,3 +93,43 @@ def test_manifest_mismatch():
     assert ev.manifest_mismatch(m, json.loads(json.dumps(m))) == ""
     assert ev.manifest_mismatch(m, {**m, "model": "other"}) == "model"
     assert ev.manifest_mismatch(m, {**m, "git": {"commit": "def"}}) == "git commit"
+
+
+class Models:
+    """client.models.retrieve that raises the given SDK error class, or returns when exc is None."""
+
+    def __init__(self, exc=None):
+        self.exc, self.models = exc, self
+
+    def retrieve(self, model):
+        if self.exc:
+            raise self.exc.__new__(self.exc)   # skip the SDK constructor, which differs across versions
+        return NS(id=model)
+
+
+def test_preflight_explains_key_and_model_problems():
+    import anthropic
+    assert ev.preflight("claude-haiku-5-5", Models()) == ""
+    assert "401" in ev.preflight("m", Models(anthropic.AuthenticationError))
+    assert "403" in ev.preflight("m", Models(anthropic.PermissionDeniedError))
+    assert "unknown model id: m" == ev.preflight("m", Models(anthropic.NotFoundError))
+
+
+class Rejecting:
+    """Every call fails the way an invalid key does."""
+
+    def __init__(self):
+        self.messages = self
+
+    def create(self, **kw):
+        import anthropic
+        raise anthropic.AuthenticationError.__new__(anthropic.AuthenticationError)
+
+
+def test_auth_error_stops_the_run_and_is_not_recorded(tmp_path, capsys):
+    jobs = ev.schedule(TASKS, list(ev.CONFIGS), 1, 0)
+    rows = ev.run_jobs(jobs, tmp_path, "rid", "claude-haiku-5-5", 5, LocalRunner(),
+                       client_factory=lambda t, cfg: Rejecting())
+    assert rows == [] and (tmp_path / "results.jsonl").read_text() == ""   # --resume will run it again
+    out = capsys.readouterr().out
+    assert "api_error: AuthenticationError" in out and "--resume rid" in out

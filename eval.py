@@ -251,6 +251,35 @@ def manifest_mismatch(old, new):
     return ""
 
 
+# API errors that will fail every later task run too: stop instead of recording them over and over.
+FATAL_API_ERRORS = ("AuthenticationError", "PermissionDeniedError", "NotFoundError")
+
+
+def preflight(model, client=None):
+    """Check the key and the model id with one free call (GET /v1/models/{id}) before spending anything.
+    Returns an error message, or "" if the API accepts both."""
+    import anthropic
+    try:
+        if client is None:
+            from llm_client import make_client
+            client = make_client()
+        client.models.retrieve(model)
+    except anthropic.AuthenticationError:
+        return ("the API rejected the key (401). Check EVAL_ANTHROPIC_API_KEY is a Claude Console API key "
+                "(starts with sk-ant-api), copied whole, without quotes or spaces, and not revoked")
+    except anthropic.PermissionDeniedError:
+        return "the key has no access to this model or workspace (403)"
+    except anthropic.NotFoundError:
+        return f"unknown model id: {model}"
+    except anthropic.APIConnectionError as e:
+        return f"cannot reach the API: {e}"
+    except anthropic.AnthropicError as e:
+        return f"{type(e).__name__}: {e}"
+    except TypeError as e:   # the SDK raises this when it finds no credentials at all
+        return f"no API key found; set EVAL_ANTHROPIC_API_KEY ({e})"
+    return ""
+
+
 def run_jobs(jobs, run_dir, run_id, model, max_steps, runner, done=(), max_cost_usd=None, trace_content=False,
              spent=0.0, client_factory=None):
     """Run each (repeat, task, config) job not already done, appending one row per job to results.jsonl.
@@ -271,6 +300,11 @@ def run_jobs(jobs, run_dir, run_id, model, max_steps, runner, done=(), max_cost_
                          run_id=run_id, trace_content=trace_content, sandbox=runner,
                          client=client_factory(t, cfg) if client_factory else None, **CONFIGS[cfg])
             r["run_id"], r["repeat"], r["config"] = run_id, i, cfg
+            if r["stop"].startswith("api_error") and r["stop"].endswith(FATAL_API_ERRORS):
+                # not written to results.jsonl, so --resume runs this job again once the cause is fixed
+                print(f"\nstopped: {r['stop']} on {t['id']} ({cfg}); every later run would fail the same way. "
+                      f"Fix it, then continue with --resume {run_id}")
+                break
             rows.append(r)
             spent += r["cost_usd"]
             f.write(json.dumps(r) + "\n")
@@ -358,6 +392,9 @@ def main():
             sys.exit("uncommitted changes: an ablation must run from a commit so every configuration "
                      "is the same code (commit first, or pass --allow-dirty)")
         print("warning: uncommitted changes; this run is not reproducible from a commit")
+
+    if err := preflight(args.model):   # after the local checks, so those need no network
+        sys.exit(f"preflight failed, nothing was run: {err}")
 
     done, rows = set(), []
     if args.resume:
