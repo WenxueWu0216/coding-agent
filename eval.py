@@ -1,5 +1,6 @@
 import argparse
 import json
+import random
 import shutil
 import subprocess
 import sys
@@ -9,7 +10,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from pricing import cost_usd
+from pricing import PRICES, cost_usd
 from sandbox import DEFAULT_IMAGE, LocalRunner, SandboxUnavailable, make_runner
 
 TASKS_DIR = Path(__file__).resolve().parent / "evals" / "tasks"
@@ -185,6 +186,33 @@ EMPTY_STATS = {"steps": 0, "tool_calls": 0, "edits": 0, "tool_errors": 0, "error
                "verify_runs": 0, "verify_failures": 0, "served_models": {}}
 
 
+# Feature configurations for ablation runs: which reliability features are on.
+CONFIGS = {
+    "full": {"verify": True, "memory": True},
+    "no_verify": {"verify": False, "memory": True},
+    "no_memory": {"verify": True, "memory": False},
+    "none": {"verify": False, "memory": False},
+}
+
+
+def config_name(verify, memory):
+    return next(n for n, c in CONFIGS.items() if c == {"verify": verify, "memory": memory})
+
+
+def schedule(tasks, configs, repeat, order_seed):
+    """Every (repeat, task, config) job, in run order. For each task and repeat the configs run back to
+    back, in an order shuffled by a seed derived from (order_seed, repeat, task). So no config always
+    runs first or last, time-of-day and API load are spread evenly over the configs, and the order of
+    one job never depends on which other jobs exist, which keeps --resume stable."""
+    jobs = []
+    for i in range(repeat):
+        for t in tasks:
+            order = list(configs)
+            random.Random(f"{order_seed}:{i}:{t['id']}").shuffle(order)
+            jobs += [(i, t, c) for c in order]
+    return jobs
+
+
 def summarize(rows):
     def line(name, rs):
         n = len(rs)
@@ -195,7 +223,10 @@ def summarize(rows):
         return f"{name:<14}{n:>4}{pr:>9.0%}{calls:>11.1f}{toks:>12,.0f}{cost:>11.4f}"
 
     print(f"\n{'group':<14}{'n':>4}{'pass':>9}{'tools/task':>11}{'tokens/task':>12}{'$/task':>11}")
-    for key in ("suite", "category"):
+    keys = ("suite", "category")
+    if len({r.get("config") for r in rows}) > 1:
+        keys = ("config",) + keys
+    for key in keys:
         groups = defaultdict(list)
         for r in rows:
             groups[r[key]].append(r)
@@ -207,6 +238,47 @@ def summarize(rows):
     fails = [r for r in rows if not r["passed"]]
     if fails:
         print("failed:", ", ".join(f"{r['task']} ({r['stop']})" for r in fails))
+
+
+def manifest_mismatch(old, new):
+    """What differs between a run's manifest and the current one, in ways that make the results
+    incomparable; "" if nothing does."""
+    for key in ("model", "prompt_version", "tools_version", "taskset_version", "config"):
+        if old.get(key) != new.get(key):
+            return key
+    if old["git"]["commit"] != new["git"]["commit"]:
+        return "git commit"
+    return ""
+
+
+def run_jobs(jobs, run_dir, run_id, model, max_steps, runner, done=(), max_cost_usd=None, trace_content=False,
+             spent=0.0, client_factory=None):
+    """Run each (repeat, task, config) job not already done, appending one row per job to results.jsonl.
+    client_factory is for tests; by default run_task makes a real API client."""
+    rows = []
+    multi = len({c for _, _, c in jobs}) > 1
+    with (run_dir / "results.jsonl").open("a") as f:
+        for i, t, cfg in jobs:
+            if (i, t["id"], cfg) in done:
+                continue
+            if max_cost_usd is not None and spent >= max_cost_usd:
+                left = sum(1 for j in jobs if (j[0], j[1]["id"], j[2]) not in done) - len(rows)
+                print(f"\nstopped: spent ${spent:.4f}, the --max-cost-usd limit; {left} task runs not run. "
+                      f"Continue with --resume {run_id}")
+                break
+            name = f"{t['id']}__{cfg}__r{i}" if multi else f"{t['id']}__r{i}"
+            r = run_task(t, model, max_steps, trace_path=run_dir / "traces" / f"{name}.jsonl",
+                         run_id=run_id, trace_content=trace_content, sandbox=runner,
+                         client=client_factory(t, cfg) if client_factory else None, **CONFIGS[cfg])
+            r["run_id"], r["repeat"], r["config"] = run_id, i, cfg
+            rows.append(r)
+            spent += r["cost_usd"]
+            f.write(json.dumps(r) + "\n")
+            f.flush()
+            print(f"{'PASS' if r['passed'] else 'FAIL'}  {t['id']:<24} {cfg:<10} r{i} {r['failure_type']:<12} "
+                  f"tools={r['tool_calls']:<3} tokens={r['input_tokens'] + r['output_tokens']:<7,} "
+                  f"${r['cost_usd']:.4f}")
+    return rows
 
 
 def main():
@@ -224,6 +296,20 @@ def main():
     ap.add_argument("--no-verify", action="store_true", help="disable the lint/test completion gate")
     ap.add_argument("--validate", action="store_true", help="check tasks against reference fixes; no API calls")
     ap.add_argument("--memory", action="store_true", help="give the agent long-term memory (see memory_policy.py)")
+    ap.add_argument("--ablation", action="store_true",
+                    help="run every feature configuration (full, no_verify, no_memory, none) in one run, "
+                         "interleaved per task; then: python ablation_report.py RUN_ID")
+    ap.add_argument("--configs", nargs="+", choices=list(CONFIGS),
+                    help="run only these feature configurations, interleaved like --ablation")
+    ap.add_argument("--order-seed", type=int, default=0,
+                    help="seed for the order configurations run in for each task (recorded in the manifest)")
+    ap.add_argument("--resume", metavar="RUN_ID",
+                    help="continue an interrupted run: skip task runs already in its results.jsonl; refuses if "
+                         "the model, prompt, tools, task set, commit or config changed")
+    ap.add_argument("--max-cost-usd", type=float,
+                    help="stop once the run's total cost reaches this (checked after each task run)")
+    ap.add_argument("--allow-dirty", action="store_true",
+                    help="allow an ablation run with uncommitted changes")
     ap.add_argument("--trace-content", action="store_true",
                     help="keep truncated tool args/outputs and model text in traces (default: hashes and sizes only)")
     ap.add_argument("--sandbox", choices=["docker", "none"], default="docker",
@@ -251,39 +337,59 @@ def main():
     if args.validate:
         sys.exit(0 if validate(tasks, runner) else 1)
 
+    configs = list(dict.fromkeys(CONFIGS if args.ablation else args.configs or []))
+    if configs and (args.no_verify or args.memory):
+        sys.exit("--no-verify and --memory pick one configuration; with --ablation or --configs, "
+                 "each configuration sets them itself")
+    configs = configs or [config_name(not args.no_verify, args.memory)]
+    if args.max_cost_usd is not None and args.model not in PRICES:
+        sys.exit(f"--max-cost-usd needs a price for {args.model} in pricing.py; without one every run costs $0 "
+                 "and the limit never triggers")
+
     from tracing import build_manifest
 
-    run_id = f"{datetime.now():%Y%m%d-%H%M%S}_{args.model}" + ("_noverify" if args.no_verify else "") \
-        + ("_memory" if args.memory else "")
-    run_dir = RUNS_DIR / run_id
-    run_dir.mkdir(parents=True)
-    manifest = build_manifest(run_id, args.model, args.max_steps, args.repeat, tasks, PROJECT_DIR)
-    manifest["config"]["suite"] = args.suite
-    manifest["config"]["verify"] = not args.no_verify
-    manifest["config"]["memory"] = args.memory
-    manifest["config"]["sandbox"] = runner.describe()
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    manifest = build_manifest("", args.model, args.max_steps, args.repeat, tasks, PROJECT_DIR)
+    manifest["config"].update(suite=args.suite, sandbox=runner.describe(), order_seed=args.order_seed,
+                              configs={c: CONFIGS[c] for c in configs})
+    if len(configs) == 1:   # single-config runs keep the fields report.py compare already reads
+        manifest["config"].update(CONFIGS[configs[0]])
     if manifest["git"]["dirty"]:
+        if len(configs) > 1 and not args.allow_dirty:
+            sys.exit("uncommitted changes: an ablation must run from a commit so every configuration "
+                     "is the same code (commit first, or pass --allow-dirty)")
         print("warning: uncommitted changes; this run is not reproducible from a commit")
 
-    rows = []
-    with (run_dir / "results.jsonl").open("w") as f:
-        for i in range(args.repeat):
-            for t in tasks:
-                trace_path = run_dir / "traces" / f"{t['id']}__r{i}.jsonl"
-                r = run_task(t, args.model, args.max_steps, trace_path=trace_path, verify=not args.no_verify,
-                             run_id=run_id, trace_content=args.trace_content, memory=args.memory,
-                             sandbox=runner)
-                r["run_id"], r["repeat"] = run_id, i
-                rows.append(r)
-                f.write(json.dumps(r) + "\n")
-                f.flush()
-                print(f"{'PASS' if r['passed'] else 'FAIL'}  {t['id']:<24} {r['failure_type']:<12} "
-                      f"tools={r['tool_calls']:<3} tokens={r['input_tokens'] + r['output_tokens']:<7,} "
-                      f"${r['cost_usd']:.4f}")
+    done, rows = set(), []
+    if args.resume:
+        run_dir = RUNS_DIR / args.resume
+        if not (run_dir / "manifest.json").exists():
+            sys.exit(f"cannot resume: no run at {run_dir}")
+        old = json.loads((run_dir / "manifest.json").read_text())
+        manifest["run_id"], manifest["started_at"] = old["run_id"], old["started_at"]
+        if diff := manifest_mismatch(old, manifest):
+            sys.exit(f"cannot resume {args.resume}: {diff} changed since it started")
+        rows = [json.loads(l) for l in (run_dir / "results.jsonl").read_text().splitlines() if l.strip()]
+        done = {(r["repeat"], r["task"], r["config"]) for r in rows}
+        print(f"resuming {args.resume}: {len(done)} task runs already done")
+    else:
+        suffix = "_ablation" if len(configs) > 1 else \
+            ("_noverify" if args.no_verify else "") + ("_memory" if args.memory else "")
+        manifest["run_id"] = f"{datetime.now():%Y%m%d-%H%M%S}_{args.model}{suffix}"
+        run_dir = RUNS_DIR / manifest["run_id"]
+        run_dir.mkdir(parents=True)
+        (run_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    run_id = manifest["run_id"]
+
+    jobs = schedule(tasks, configs, args.repeat, args.order_seed)
+    rows += run_jobs(jobs, run_dir, run_id, args.model, args.max_steps, runner, done=done,
+                     max_cost_usd=args.max_cost_usd, trace_content=args.trace_content,
+                     spent=sum(r["cost_usd"] for r in rows))
     summarize(rows)
     print(f"\nrun saved to {run_dir}")
-    print(f"next: python report.py {run_id}")
+    if len(configs) > 1:
+        print(f"next: python ablation_report.py {run_id}")
+    else:
+        print(f"next: python report.py {run_id}")
 
 
 if __name__ == "__main__":
