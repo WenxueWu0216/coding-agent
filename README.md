@@ -54,7 +54,7 @@ Haiku matched Sonnet on 11 of 12 hard tasks at about 1/16 of the cost, so it is 
 | + role / label / text fallback | 83% (recovers one) |
 | + model repair (Haiku or Sonnet) | **100%** (recovers both) |
 
-Not yet measured with a real model: trace analytics on real runs, and memory on vs. off. See the linked docs for why and how to produce them.
+Not yet measured with a real model: trace analytics on real runs, memory on vs. off, and the bandit tuning of prompt and tool variants (`tune.py`; built and tested with scripted runs). See the linked docs for why and how to produce them.
 
 ## Quick start
 
@@ -85,6 +85,7 @@ python eval.py --repeat 3 --model claude-haiku-5-5    # run all tasks
 python eval.py --suite hard --model claude-sonnet-5-5 # one suite
 python report.py latest                               # summary of the newest run
 python report.py OLD_RUN NEW_RUN --threshold 0.9      # regression report
+python tune.py --dry-run                              # bandit tuning of prompt/tool variants (see docs/evaluation.md)
 ```
 
 **Run the tests** (no API key needed; a scripted fake replaces the model):
@@ -112,7 +113,7 @@ Full threat model, container flags and known gaps: [docs/security.md](docs/secur
 | Area | Files |
 |---|---|
 | Agent | `cli.py`, `agent.py`, `safety.py`, `sandbox.py`, `verify.py`, `review.py`, `checkpoints.py`, `pricing.py` |
-| Evaluation | `eval.py`, `evals/`, `report.py`, `model_log.py`, `bench_sandbox.py`, `llm_client.py` |
+| Evaluation | `eval.py`, `evals/`, `report.py`, `tune.py`, `bandit.py`, `model_log.py`, `bench_sandbox.py`, `llm_client.py` |
 | Trace analytics | `tracing.py`, `loader.py`, `schema.sql`, `queries/`, `queries.py`, `api.py`, `bench.py`, `docker-compose.yml` |
 | Memory | `memory.py`, `memory_policy.py`, `memory_tools.py`, `mcp_server.py`, `examples/` |
 | Browser | `browser.py`, `browser_dom.js`, `browser_safety.py`, `browser_tools.py`, `browser_mcp_server.py`, `workflow.py`, `browser_cli.py`, `browser_eval.py`, `webapps/`, `config/` |
@@ -124,7 +125,7 @@ Done: agent loop, safety layer, Docker sandbox, evaluation harness, completion g
 
 Next:
 
-- [ ] Real-run numbers for trace analytics and memory (need a run with an API key)
+- [ ] Real-run numbers for trace analytics, memory and bandit tuning (need a run with an API key)
 - [ ] Reliability: retries with backoff, circuit breaker
 - [ ] CI regression gate in GitHub Actions; pipx packaging and a demo GIF
 - [ ] Session explorer UI and MCP client support
