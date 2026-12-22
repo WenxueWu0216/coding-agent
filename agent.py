@@ -95,8 +95,13 @@ def auto_approve(name, args):
 
 class Agent:
     def __init__(self, workspace=".", model=MODEL, approver=ask_user, max_steps=20, client=None, verbose=True,
-                 verify=True, max_verify_attempts=3, reviewer=None, memory=None, browser=None, sandbox=None):
+                 verify=True, max_verify_attempts=3, reviewer=None, memory=None, browser=None, sandbox=None,
+                 system_prompt=None, tools=None):
         self.root = Path(workspace).resolve()
+        # Overrides for SYSTEM and TOOLS, so prompt and tool-description variants can be compared (tune.py).
+        # Only the text the model sees changes; tool names and dispatch stay the same.
+        self.system_prompt = system_prompt or SYSTEM
+        self.base_tools = tools or TOOLS
         # Where run_bash and the completion gate run code: LocalRunner (this machine) or DockerSandbox
         self.runner = sandbox or LocalRunner()
         self.model = model
@@ -217,7 +222,7 @@ class Agent:
 
     # ---------- memory ----------
     def _tools(self):
-        tools = TOOLS + anthropic_tools() if self.memory else TOOLS
+        tools = self.base_tools + anthropic_tools() if self.memory else self.base_tools
         if self.browser:
             from browser_tools import anthropic_tools as browser_tools
             tools = tools + browser_tools()
@@ -226,7 +231,7 @@ class Agent:
     def _system(self, messages):
         """SYSTEM plus the Memory section. Memories are retrieved again before every model call, using
         the current request and the model's latest words, so what it sees tracks what it is doing."""
-        system = f"{SYSTEM}\n\n{BROWSER_NOTE}" if self.browser else SYSTEM
+        system = f"{self.system_prompt}\n\n{BROWSER_NOTE}" if self.browser else self.system_prompt
         if not self.memory:
             return system
         request = next((m["content"] for m in reversed(messages)

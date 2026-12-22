@@ -118,18 +118,21 @@ def _delta(runner, before):
 
 
 def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, run_id="", trace_content=False,
-             memory=False, memory_config=None, sandbox=None):
+             memory=False, memory_config=None, sandbox=None, system_prompt=None, tools=None):
     """Run one task. A task with "sessions" runs each prompt as a fresh conversation in the same workspace;
     with memory=True the sessions share a memory store, so later sessions can use what earlier ones learned.
 
     With a DockerSandbox of scope "task", the task gets its own container (TaskContainer): started after the
     workspace is copied, used for every command of every session, and removed before grading. The hidden
-    test then runs in a fresh container, so nothing the agent left running or wrote to /tmp can touch it."""
+    test then runs in a fresh container, so nothing the agent left running or wrote to /tmp can touch it.
+
+    system_prompt and tools override agent.SYSTEM and agent.TOOLS (tune.py compares such variants); the row
+    records the hashes of the ones used, so results from different variants are never mixed up."""
     import anthropic
-    from agent import Agent, auto_approve
+    from agent import SYSTEM, TOOLS, Agent, auto_approve
     from memory import MemoryStore
     from memory_policy import MemoryConfig, MemoryManager
-    from tracing import Tracer, failure_root_cause, utc_ms
+    from tracing import Tracer, failure_root_cause, sha, utc_ms
 
     if client is None:   # reads EVAL_ANTHROPIC_API_KEY when set; see llm_client.py
         from llm_client import make_client
@@ -156,7 +159,8 @@ def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, 
             try:
                 for i, prompt in enumerate(prompts):
                     agent = Agent(workspace=ws, model=model, approver=auto_approve, max_steps=max_steps,
-                                  client=client, verbose=False, verify=verify, sandbox=box)
+                                  client=client, verbose=False, verify=verify, sandbox=box,
+                                  system_prompt=system_prompt, tools=tools)
                     if store:
                         agent.memory = MemoryManager(store, project=task["id"], session_id=f"{task['id']}-s{i}",
                                                      client=agent.client, model=model,
@@ -194,7 +198,8 @@ def run_task(task, model, max_steps, client=None, trace_path=None, verify=True, 
 
     cost = cost_usd(model, stats["input_tokens"], stats["output_tokens"])
     row = {"task": task["id"], "suite": task["suite"], "category": task["category"], "model": model,
-           "verify": verify, "memory": memory,
+           "verify": verify, "memory": memory, "max_steps": max_steps,
+           "prompt_version": sha(system_prompt or SYSTEM), "tools_version": sha(tools or TOOLS),
            "passed": passed, "failure_type": classify(passed, stats, bool(tampered)),
            "tampered": tampered, "cost_usd": round(cost, 5), **stats, **timing,
            "test_log": None if passed else log}
