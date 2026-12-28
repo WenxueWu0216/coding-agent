@@ -1,6 +1,10 @@
 """Tests for the eval harness and tracing, using scripted fake models (no API key needed)."""
 import json
+import shutil
+import sys
 from types import SimpleNamespace as NS
+
+import pytest
 
 import eval as ev
 import report
@@ -137,6 +141,38 @@ def test_compare_flags_regressions(tmp_path, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "100% -> 0%" in out and "regressions (2)" in out
     assert report.compare(bad, good, threshold=0.8) == 0
+
+
+def report_exit_code(monkeypatch, *argv):
+    monkeypatch.setattr(sys, "argv", ["report.py", *map(str, argv)])
+    with pytest.raises(SystemExit) as e:
+        report.main()
+    return e.value.code
+
+
+def test_fail_on_regression_gates_the_exit_code(tmp_path, monkeypatch, capsys):
+    good = make_run(tmp_path / "runs", "a_good", OracleClient, monkeypatch)
+    # One task regresses while the other still passes, so no pass-rate threshold is involved.
+    worse = make_run(tmp_path / "runs", "b_worse", lambda t: OracleClient(t) if t["id"].startswith("01")
+                     else FakeClient([([text("nah")], "end_turn")]), monkeypatch)
+    saved = shutil.copytree(good, tmp_path / "saved" / "baseline")   # outside RUNS_DIR: passed as a path
+
+    assert report_exit_code(monkeypatch, saved, "b_worse") == 0                          # report only
+    assert report_exit_code(monkeypatch, saved, "b_worse", "--fail-on-regression") == 1
+    assert "FAIL: 1 task(s) regressed" in capsys.readouterr().out
+    assert report_exit_code(monkeypatch, saved, "a_good", "--fail-on-regression") == 0   # unchanged
+    assert report_exit_code(monkeypatch, worse, good, "--fail-on-regression") == 0       # improved
+    assert report_exit_code(monkeypatch, saved, "--fail-on-regression") == 2             # one run: usage error
+
+
+def test_fail_on_regression_needs_shared_tasks(tmp_path, monkeypatch, capsys):
+    good = make_run(tmp_path, "a_good", OracleClient, monkeypatch)
+    other = shutil.copytree(good, tmp_path / "b_other")
+    rows = [json.loads(l) for l in (good / "results.jsonl").read_text().splitlines()]
+    (other / "results.jsonl").write_text("".join(json.dumps({**r, "task": "x" + r["task"]}) + "\n" for r in rows))
+    assert report.compare(good, other, threshold=0, fail_on_regression=True) == 1
+    out = capsys.readouterr().out
+    assert "no tasks in common" in out and "not in new  (2)" in out
 
 
 def test_suites():

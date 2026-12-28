@@ -3,8 +3,11 @@
   python report.py latest                 summary of the newest run
   python report.py RUN_ID                 summary of one run
   python report.py OLD_RUN NEW_RUN        regression report between two runs
+  python report.py OLD_RUN NEW_RUN --fail-on-regression   the same, but exit 1 if any task got worse (used in CI)
   python report.py RUN_ID --trace TASK    step-by-step trace of one task
   python report.py --trace-file PATH      step-by-step view of any trace file (e.g. a browser replay)
+
+A run is a run id under evals/runs/, or a path to a run directory saved elsewhere.
 """
 import argparse
 import json
@@ -22,10 +25,10 @@ def resolve(run):
         if not runs:
             sys.exit("no runs yet")
         return runs[-1]
-    p = RUNS_DIR / run
-    if not p.exists():
-        sys.exit(f"run not found: {p}")
-    return p
+    for p in (RUNS_DIR / run, Path(run)):   # a run id, or a path such as evals/ci_runs/baseline
+        if p.is_dir():
+            return p
+    sys.exit(f"run not found: {run} (looked in {RUNS_DIR} and as a path)")
 
 
 def load(run_dir):
@@ -107,7 +110,7 @@ def group_by_task(rows):
     return g
 
 
-def compare(old_dir, new_dir, threshold):
+def compare(old_dir, new_dir, threshold, fail_on_regression=False):
     m1, r1 = load(old_dir)
     m2, r2 = load(new_dir)
     print(f"old  {m1['run_id']}\nnew  {m2['run_id']}\n")
@@ -136,10 +139,21 @@ def compare(old_dir, new_dir, threshold):
     print(f"\nregressions ({len(regressions)}): {', '.join(regressions) or 'none'}")
     print(f"fixes       ({len(fixes)}): {', '.join(fixes) or 'none'}")
 
+    missing = sorted(set(g1) - set(g2))
+    if missing:
+        print(f"not in new  ({len(missing)}): {', '.join(missing)}")
+
+    failures = []
     if p2 < threshold:
-        print(f"\nFAIL: pass rate {p2:.0%} is below the {threshold:.0%} threshold")
-        return 1
-    return 0
+        failures.append(f"pass rate {p2:.0%} is below the {threshold:.0%} threshold")
+    if fail_on_regression:
+        if regressions:
+            failures.append(f"{len(regressions)} task(s) regressed")
+        if not set(g1) & set(g2):   # nothing was compared, so "no regressions" would be meaningless
+            failures.append("the runs have no tasks in common")
+    for reason in failures:
+        print(f"\nFAIL: {reason}")
+    return 1 if failures else 0
 
 
 def content(e, key, n):
@@ -262,7 +276,11 @@ def main():
     ap.add_argument("--trace", help="print the trace of one task")
     ap.add_argument("--trace-file", help="print one trace file, e.g. from browser_cli.py replay")
     ap.add_argument("--threshold", type=float, default=0.0, help="fail (exit 1) if new pass rate is below this")
+    ap.add_argument("--fail-on-regression", action="store_true",
+                    help="with two runs, fail (exit 1) if any task's pass rate dropped")
     args = ap.parse_args()
+    if args.fail_on_regression and (len(args.runs) != 2 or args.trace or args.trace_file):
+        ap.error("--fail-on-regression needs exactly two runs")   # otherwise the gate would silently pass
 
     if args.trace_file:
         show_trace_file(args.trace_file)
@@ -275,7 +293,7 @@ def main():
     elif len(dirs) == 1:
         summary(dirs[0])
     else:
-        sys.exit(compare(dirs[0], dirs[1], args.threshold))
+        sys.exit(compare(dirs[0], dirs[1], args.threshold, args.fail_on_regression))
 
 
 if __name__ == "__main__":

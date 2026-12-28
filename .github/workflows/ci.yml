@@ -1,0 +1,51 @@
+name: CI
+
+on: push
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      clickhouse:   # same image and settings as docker-compose.yml; without it the ClickHouse tests skip
+        image: clickhouse/clickhouse-server:24.8
+        ports:
+          - 8123:8123
+        env:
+          CLICKHOUSE_SKIP_USER_SETUP: "1"
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "wget -qO- http://localhost:8123/ping"
+          --health-interval 2s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"   # same as sandbox/Dockerfile
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Install the browser for the Playwright tests
+        run: python -m playwright install --with-deps chromium
+      - name: Build the sandbox image
+        run: docker build -t coding-agent-sandbox sandbox/
+      - run: pytest -q -rs   # -rs lists skipped tests, so a missing service is visible
+
+  regression-gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Compare the saved eval runs   # report.py needs only the standard library
+        run: |
+          if [ ! -d evals/ci_runs/baseline ] && [ ! -d evals/ci_runs/candidate ]; then
+            echo "::notice::Regression gate skipped: no saved runs in evals/ci_runs/ (see its README.md)"
+            exit 0
+          fi
+          python report.py evals/ci_runs/baseline evals/ci_runs/candidate --fail-on-regression
