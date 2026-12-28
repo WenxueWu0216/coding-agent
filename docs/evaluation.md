@@ -14,4 +14,4 @@
 - **JSONL traces:** one file per task run, with an event for every model call (latency, tokens, stop reason), tool call and tool result (argument and output hashes and sizes, latency, typed error; content only with `--trace-content`). See [Trace Analytics](trace-analytics.md).
 - **Error taxonomy:** tools raise typed errors (`edit_mismatch`, `policy_block`, `file_not_found`, `bad_args`, `timeout`, …). Task failures are classified as `api_error`, `harness_crash`, `rolled_back`, `step_limit`, `tampered`, `no_change`, or `wrong_fix`, separating infrastructure problems from agent mistakes.
 - **Latency and cost:** model time vs. tool time, p50/p95 per task, and token cost per task.
-- **Regression report:** compares two runs task by task, flags changed prompt/tool/task versions, and exits non-zero below a pass-rate threshold so it can gate CI.
+- **Regression report:** compares two runs task by task, flags changed prompt/tool/task versions, and exits non-zero below a pass-rate threshold (`--threshold`) or when any task's pass rate drops (`--fail-on-regression`). CI runs the latter on the two runs saved in [`evals/ci_runs/`](../evals/ci_runs/README.md).

@@ -85,6 +85,7 @@ python eval.py --repeat 3 --model claude-haiku-5-5    # run all tasks
 python eval.py --suite hard --model claude-sonnet-5-5 # one suite
 python report.py latest                               # summary of the newest run
 python report.py OLD_RUN NEW_RUN --threshold 0.9      # regression report
+python report.py OLD_RUN NEW_RUN --fail-on-regression # exit 1 if any task got worse
 ```
 
 **Run the tests** (no API key needed; a scripted fake replaces the model):
@@ -94,6 +95,8 @@ pytest -q
 ```
 
 Docker tests are skipped without Docker, and ClickHouse tests are skipped unless `docker compose up -d` is running.
+
+GitHub Actions runs the full suite on every push, with both available, and compares the two eval runs saved in [`evals/ci_runs/`](evals/ci_runs/README.md) when they are present.
 
 ## Safety at a glance
 
@@ -116,16 +119,17 @@ Full threat model, container flags and known gaps: [docs/security.md](docs/secur
 | Trace analytics | `tracing.py`, `loader.py`, `schema.sql`, `queries/`, `queries.py`, `api.py`, `bench.py`, `docker-compose.yml` |
 | Memory | `memory.py`, `memory_policy.py`, `memory_tools.py`, `mcp_server.py`, `examples/` |
 | Browser | `browser.py`, `browser_dom.js`, `browser_safety.py`, `browser_tools.py`, `browser_mcp_server.py`, `workflow.py`, `browser_cli.py`, `browser_eval.py`, `webapps/`, `config/` |
-| Tests | `test_*.py`, one file per module |
+| Tests and CI | `test_*.py`, one file per module; `.github/workflows/ci.yml` |
 
 ## Roadmap
 
-Done: agent loop, safety layer, Docker sandbox, evaluation harness, completion gate, diff review, `/undo`, trace analytics, memory, browser automation.
+Done: agent loop, safety layer, Docker sandbox, evaluation harness, completion gate, diff review, `/undo`, trace analytics, memory, browser automation, CI on every push (tests and eval regression gate).
 
 Next:
 
 - [ ] Real-run numbers for trace analytics and memory (need a run with an API key)
 - [ ] Reliability: retries with backoff, circuit breaker
-- [ ] CI regression gate in GitHub Actions; pipx packaging and a demo GIF
+- [ ] Save real baseline and candidate runs for the CI regression gate (need a run with an API key)
+- [ ] pipx packaging and a demo GIF
 - [ ] Session explorer UI and MCP client support
 - [ ] Browser: DNS pinning, multiple tabs, recording across page navigations
